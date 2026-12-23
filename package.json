@@ -1,0 +1,16 @@
+{
+  "name": "fazza-campus",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/embed.mjs && bash scripts/build.sh",
+    "validate": "node scripts/validate-artifact.mjs",
+    "dev": "node local.mjs",
+    "firebase-build": "node firebase/build.mjs",
+    "test": "node firebase/test.mjs && node verify.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "firebase": "13.5.1"
+  }
+}

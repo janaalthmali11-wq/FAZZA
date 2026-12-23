@@ -1,0 +1,96 @@
+// Paste inside match /databases/{database}/documents, before its closing brace.
+function fzUser(){return request.auth!=null && request.auth.token.firebase.sign_in_provider=='anonymous';}
+function fzMe(){return request.auth.uid;}
+function fzMonitor(){return request.auth!=null && request.auth.token.firebase.sign_in_provider=='password' && exists(/databases/$(database)/documents/monitors/$(request.auth.uid));}
+function fzNote(){
+ let d=request.resource.data;
+ return d.keys().hasOnly(['at','author','body']) && d.author==fzMe() && d.at==request.time && d.body is string && d.body.size()>0 && d.body.size()<=500;
+}
+match /fzProfiles/{uid}{
+ allow get: if fzUser() && uid==fzMe();
+ allow create,update: if fzUser() && uid==fzMe() && request.resource.data.keys().hasOnly(['state','at']) && request.resource.data.at==request.time && request.resource.data.state is map;
+ match /events/{eid}{
+  allow read: if (fzUser() && uid==fzMe()) || fzMonitor();
+  allow create: if fzUser() && uid==fzMe() && request.resource.data.keys().hasOnly(['at','task','attempt','kind','value','time','id']) && request.resource.data.id==eid && request.resource.data.at==request.time && request.resource.data.task is string && request.resource.data.kind is string && request.resource.data.value is number && request.resource.data.time is number;
+ }
+}
+match /fzHelp/{hid}{
+ function valid(d){
+  return d.item is int && d.item>=0 && d.item<=5 && d.spot is int && d.spot in [0,1,2];
+ }
+ function transition(a,b){
+  let fields=b.diff(a).affectedKeys();
+  let own=a.owner==fzMe();
+  let helper=a.helper==fzMe();
+  return b.rev==a.rev+1 && (
+   (a.phase=='Open' && own && b.phase=='Open' && fields.hasOnly(['rev','item','spot']) && valid(b)) ||
+   (a.phase=='Open' && !own && b.phase=='Offered' && b.helper==fzMe() && b.contact in ['Chat','Masked demo'] && fields.hasOnly(['rev','phase','helper','contact'])) ||
+   (a.phase=='Offered' && (own||helper) && b.phase=='Open' && b.helper==null && b.contact==null && fields.hasOnly(['rev','phase','helper','contact'])) ||
+   (a.phase=='Arrived' && own && b.phase=='On loan' && b.due is int && b.due>request.time.toMillis() && b.due<request.time.toMillis()+90000000 && fields.hasOnly(['rev','phase','due'])) ||
+   (fields.hasOnly(['rev','phase']) && (
+    (own && a.phase=='Open' && b.phase=='Cancelled') ||
+    (own && a.phase=='Offered' && b.phase=='Accepted') ||
+    (helper && a.phase=='Accepted' && b.phase=='Arrived') ||
+    (helper && a.phase=='Arrived' && b.phase=='Accepted') ||
+    (helper && a.phase=='On loan' && b.phase=='Returned')
+   )));
+ }
+ function initial(d){
+  return d.keys().hasOnly(['at','item','spot','owner','helper','phase','rev','contact','due']) && valid(d) && d.owner==fzMe() && d.helper==null && d.phase=='Open' && d.rev==0 && d.at==request.time && d.due==null && d.contact==null;
+ }
+ allow read: if fzUser() && (resource.data.phase=='Open' || resource.data.owner==fzMe() || resource.data.helper==fzMe());
+ allow create: if fzUser() && initial(request.resource.data);
+ allow update: if fzUser() && transition(resource.data,request.resource.data);
+ match /messages/{mid}{
+  function member(){
+   let h=get(/databases/$(database)/documents/fzHelp/$(hid)).data;
+   return (h.owner==fzMe() || h.helper==fzMe()) && h.phase in ['Accepted','Arrived','On loan'];
+  }
+  allow read: if fzUser() && member();
+  allow create: if fzUser() && member() && fzNote();
+ }
+}
+match /fzListings/{lid}{
+ function validItem(d){
+  return d.keys().hasOnly(['title','details','duration','place','photo','owner','active','closed','at']) && d.owner==fzMe() && d.at==request.time && d.active==null && d.closed==false && d.title is string && d.title.size()<=48 && d.details is string && d.details.size()<=220 && d.place is string && d.place.size()<=64 && d.duration is string && d.duration.size()<=32 && d.photo is string && d.photo.size()<=180000;
+ }
+ function linked(rid,status){
+  let r=getAfter(/databases/$(database)/documents/fzLoans/$(rid)).data;
+  return r.listing==lid && r.status==status && r.owner==fzMe();
+ }
+ function change(a,b){
+  return a.owner==fzMe() && !a.closed && (
+   (a.active==null && b.closed==true && b.diff(a).affectedKeys().hasOnly(['closed'])) ||
+   (b.diff(a).affectedKeys().hasOnly(['active']) && (
+    (a.active==null && b.active is string && linked(b.active,'Accepted')) ||
+    (a.active is string && b.active==null && linked(a.active,'Returned')))));
+ }
+ allow read: if fzUser();
+ allow create: if fzUser() && validItem(request.resource.data);
+ allow update: if fzUser() && change(resource.data,request.resource.data);
+}
+match /fzLoans/{rid}{
+ function member(d){return d.owner==fzMe() || d.borrower==fzMe();}
+ function newLoan(d){
+  let l=get(/databases/$(database)/documents/fzListings/$(d.listing)).data;
+  return d.keys().hasOnly(['listing','at','owner','borrower','status','title','place','duration']) && d.borrower==fzMe() && d.owner!=fzMe() && d.owner==l.owner && d.title==l.title && d.place==l.place && d.duration==l.duration && !l.closed && l.active==null && d.status=='Pending' && d.at==request.time;
+ }
+ function decide(a,b){
+  let l=getAfter(/databases/$(database)/documents/fzListings/$(a.listing)).data;
+  return a.owner==fzMe() && b.diff(a).affectedKeys().hasOnly(['status']) && !l.closed &&
+   ((a.status=='Pending' && ((b.status=='Accepted' && l.active==rid) || b.status=='Declined')) ||
+    (a.status=='Accepted' && b.status=='Returned' && l.active==null));
+ }
+ allow read: if fzUser() && member(resource.data);
+ allow create: if fzUser() && newLoan(request.resource.data);
+ allow update: if fzUser() && decide(resource.data,request.resource.data);
+ match /messages/{mid}{
+  function participant(writeMsg){
+   let r=get(/databases/$(database)/documents/fzLoans/$(rid)).data;
+   let l=get(/databases/$(database)/documents/fzListings/$(r.listing)).data;
+   return (r.owner==fzMe()||r.borrower==fzMe()) && (!writeMsg || (!l.closed && (r.status=='Accepted'||(r.status=='Pending'&&l.active==null))));
+  }
+  allow read: if fzUser() && participant(false);
+  allow create: if fzUser() && participant(true) && fzNote();
+ }
+}

@@ -1,0 +1,3 @@
+const cacheName='fazza-phase3-v7'
+self.addEventListener('install',e=>e.waitUntil(caches.open(cacheName).then(c=>c.addAll(['./','index.html','main.js','sharing.js','peer.js','cloud.js','firestore.js','style.css','manifest.webmanifest',...['charger.png','calculator.png','umbrella.png','welcome.png','icon192.png','icon512.png',...[400,600,700].map(n=>'inter-latin-'+n+'-normal.woff2')].map(p=>'assets/'+p)]))))
+self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&new URL(e.request.url).origin===location.origin&&!e.request.url.endsWith('cloud-config.json'))e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)))})

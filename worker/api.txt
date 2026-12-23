@@ -1,0 +1,282 @@
+const headers = { "Cache-Control": "no-store" };
+export default {
+  async fetch(req, env) {
+    const u = new URL(req.url), p = u.pathname;
+    if (!p.startsWith("/api/")) {
+      const a = assets[p === "/" ? "/index.html" : p];
+      if (!a || !Array.isArray(a))
+        return new Response("Missing", { status: 404 });
+      return new Response(
+        Uint8Array.from(atob(a[1]), (x) => x.charCodeAt(0)),
+        {
+          headers: {
+            "Content-Type": a[0],
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-cache"
+          }
+        }
+      );
+    }
+    const reject = () => new Response("Invalid request", { status: 400 });
+    const token = req.headers.get("X-Fazza-Session");
+    const key = token && /^[0-9a-f-]{36}$/.test(token) ? "live-" + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))), (b) => b.toString(16).padStart(2, "0")).join("") : req.headers.get("cookie")?.match(/(?:^|; *)__Host-fazza=([a-f0-9-]{36})(?:;|$)/)?.[1];
+    const sid = key || crypto.randomUUID(), db = env.DB;
+    const result = (data) => Response.json(data, {
+      headers: key ? headers : {
+        ...headers,
+        "Set-Cookie": "__Host-fazza=" + sid + "; HttpOnly; Secure; Path=/; SameSite=Lax; Max-Age=604800"
+      }
+    });
+    if (p === "/api/help") return key ? help(req, u, sid, db, result, reject) : reject();
+    if (!["/api/profile", "/api/event", "/api/events"].includes(p))
+      return key ? market(req, u, sid, db, result) : reject();
+    if (req.method === "GET") {
+      if (p === "/api/profile") {
+        const row = await db.prepare("SELECT payload FROM profiles WHERE sid=?").bind(sid).first();
+        return result(row ? JSON.parse(row.payload) : null);
+      }
+      if (p === "/api/events" && key) {
+        const rows = await db.prepare(
+          "SELECT payload FROM events WHERE sid=? ORDER BY rowid DESC LIMIT 80"
+        ).bind(sid).all();
+        return result(rows.results.map((row) => JSON.parse(row.payload)));
+      }
+      return reject();
+    }
+    if (!key || req.method !== "POST" || req.headers.get("origin") !== u.origin || req.headers.get("content-type") !== "application/json")
+      return reject();
+    const raw = await req.text();
+    if (raw.length > 4096) return reject();
+    let o;
+    try {
+      o = JSON.parse(raw);
+    } catch {
+      return reject();
+    }
+    if (!o || typeof o !== "object") return reject();
+    if (p === "/api/event") {
+      if (!/^[a-f0-9-]{36}$/.test(o.id) || !Number.isFinite(o.value) || !Number.isFinite(o.time) || typeof o.kind !== "string" || typeof o.task !== "string")
+        return reject();
+      await db.prepare("INSERT OR IGNORE INTO events(sid,eid,payload) VALUES(?,?,?)").bind(sid, o.id, raw).run();
+    } else if (p === "/api/profile") {
+      if (!Array.isArray(o.borrow) || o.borrow.some((i) => ![0, 1, 2].includes(i)) || !o.replies || !["", "listed", "available", "reserved"].includes(o.offer))
+        return reject();
+      await db.prepare(
+        "INSERT INTO profiles(sid,payload) VALUES(?,?) ON CONFLICT(sid) DO UPDATE SET payload=excluded.payload"
+      ).bind(sid, raw).run();
+    } else return reject();
+    return result(true);
+  }
+};
+async function market(req, u, sid, db, result) {
+  const get = req.method === "GET", path = u.pathname.slice(5);
+  const error = (message = "Please check the details.", status2 = 400) => Response.json({ message }, { status: status2, headers });
+  const stmt = (sql, ...args) => db.prepare(sql).bind(...args);
+  const all = async (...args) => (await stmt(...args).all()).results;
+  const one = (...args) => stmt(...args).first();
+  const run = async (...args) => {
+    const r = await stmt(...args).run();
+    return r.meta?.changes ?? r.changes;
+  };
+  let data = {};
+  if (!get) {
+    if (req.method !== "POST" || req.headers.get("origin") !== u.origin || req.headers.get("content-type") !== "application/json")
+      return error();
+    const raw = await req.text();
+    if (raw.length > 2e5) return error("Photo too large.");
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return error();
+    }
+    if (!data || typeof data !== "object") return error();
+  }
+  const id = get ? u.searchParams.get("id") : data.id;
+  const valid = (v, n) => typeof v === "string" && v.trim().length > 0 && v.length <= n;
+  const open = "l.closed=0 AND NOT EXISTS (SELECT 1 FROM loans a WHERE a.listing=l.id AND a.status='Accepted')";
+  const status = "CASE WHEN l.closed=1 AND r.status='Pending' THEN 'Closed' WHEN r.status='Pending' AND EXISTS(SELECT 1 FROM loans a WHERE a.listing=l.id AND a.status='Accepted') THEN 'Unavailable' ELSE r.status END";
+  const fields = "l.id,l.title,l.details,l.place,l.duration,length(l.photo)>0 AS photo,l.owner=? AS mine";
+  if (get && path === "market") {
+    const listings = await all(
+      "SELECT " + fields + ", CASE WHEN " + open + " THEN 'Available' ELSE 'Reserved' END AS status FROM listings l WHERE l.closed=0 AND (l.owner=? OR (" + open + " AND NOT EXISTS(SELECT 1 FROM loans r WHERE r.listing=l.id AND r.borrower=?))) ORDER BY l.rowid DESC LIMIT 80",
+      sid,
+      sid,
+      sid
+    );
+    const loans = await all(
+      "SELECT " + fields + ",r.id AS rid," + status + " AS status,(SELECT body FROM chat WHERE loan=r.id ORDER BY id DESC LIMIT 1) AS last FROM loans r JOIN listings l ON r.listing=l.id WHERE l.owner=? OR r.borrower=? ORDER BY coalesce((SELECT max(id) FROM chat WHERE loan=r.id),0) DESC,r.rowid DESC LIMIT 100",
+      sid,
+      sid,
+      sid
+    );
+    return result({ listings, loans });
+  }
+  if (!get && path === "market") {
+    const { title, details, place, duration, photo } = data;
+    if (!valid(title, 48) || !valid(details, 220) || !valid(place, 64) || !valid(duration, 32) || typeof photo !== "string" || photo && (!photo.startsWith("data:image/jpeg;base64,/9j/") || photo.length > 18e4 || !/^[A-Za-z0-9+/=]+$/.test(photo.slice(23))))
+      return error();
+    const lid = crypto.randomUUID();
+    await run(
+      "INSERT INTO listings(id,owner,title,details,place,duration,photo) VALUES(?,?,?,?,?,?,?)",
+      lid,
+      sid,
+      title.trim(),
+      details.trim(),
+      place.trim(),
+      duration,
+      photo
+    );
+    return result({ id: lid });
+  }
+  if (!valid(id, 40)) return error();
+  if (get && path === "photo") {
+    const r = await one(
+      "SELECT photo FROM listings l WHERE l.id=? AND (l.closed=0 OR l.owner=? OR EXISTS(SELECT 1 FROM loans WHERE listing=l.id AND borrower=?))",
+      id,
+      sid,
+      sid
+    );
+    if (!r?.photo) return error("Missing image", 404);
+    return new Response(
+      Uint8Array.from(atob(r.photo.slice(23)), (x) => x.charCodeAt(0)),
+      {
+        headers: {
+          ...headers,
+          "Content-Type": "image/jpeg",
+          "X-Content-Type-Options": "nosniff"
+        }
+      }
+    );
+  }
+  if (!get && path === "close") {
+    const ok = await run(
+      "UPDATE listings AS l SET closed=1 WHERE id=? AND owner=? AND " + open,
+      id,
+      sid
+    );
+    return ok ? result(true) : error("This offer cannot be closed.", 409);
+  }
+  if (!get && path === "request") {
+    const rid = crypto.randomUUID();
+    const ok = await run(
+      "INSERT OR IGNORE INTO loans(id,listing,borrower) SELECT ?,l.id,? FROM listings l WHERE l.id=? AND l.owner<>? AND " + open,
+      rid,
+      sid,
+      id,
+      sid
+    );
+    return ok ? result({ id: rid }) : error(
+      "This item is unavailable or already requested. Check Messages.",
+      409
+    );
+  }
+  const read = () => one(
+    "SELECT l.title,l.place,l.duration,l.owner=? AS mine," + status + " AS status FROM loans r JOIN listings l ON l.id=r.listing WHERE r.id=? AND (l.owner=? OR r.borrower=?)",
+    sid,
+    id,
+    sid,
+    sid
+  );
+  const info = await read();
+  if (!info) return error("Request unavailable.", 404);
+  if (!get && path === "decision") {
+    if (!info.mine) return error("Only the lender can decide.", 403);
+    const choice = data.status;
+    if (!["Accepted", "Declined", "Returned"].includes(choice) || info.status !== (choice === "Returned" ? "Accepted" : "Pending"))
+      return error("This request has changed.", 409);
+    if (choice === "Returned") {
+      await run(
+        "UPDATE listings SET closed=1 WHERE id=(SELECT listing FROM loans WHERE id=? AND status='Accepted') AND owner=?",
+        id,
+        sid
+      );
+      await run(
+        "UPDATE loans SET status='Returned' WHERE id=? AND status='Accepted'",
+        id
+      );
+    } else if (!await run(
+      "UPDATE OR IGNORE loans SET status=? WHERE id=? AND status='Pending' AND listing IN (SELECT l.id FROM listings l WHERE l.owner=? AND " + open + ")",
+      choice,
+      id,
+      sid
+    ))
+      return error("Already reserved.", 409);
+    return result(await read());
+  }
+  if (path === "chat") {
+    if (!get) {
+      if (!valid(data.body, 500) || !["Pending", "Accepted"].includes(info.status))
+        return error("This chat is closed or the message is empty.");
+      await run(
+        "INSERT INTO chat(loan,sender,body,created) VALUES(?,?,?,?)",
+        id,
+        sid,
+        data.body.trim(),
+        Date.now()
+      );
+    }
+    const after = Math.max(0, Number(u.searchParams.get("after")) || 0);
+    const messages = await all(
+      "SELECT id,sender=? AS mine,body,created FROM chat WHERE loan=? AND id>? ORDER BY id LIMIT 100",
+      sid,
+      id,
+      after
+    );
+    return result({ ...info, messages });
+  }
+  return error();
+}
+async function help(req, u, sid, db, result, reject) {
+  const q = (sql, ...args) => db.prepare(sql).bind(...args);
+  if (req.method === "GET") {
+    const rows = (await q("SELECT id,item,spot,phase,owner=? AS mine,helper=? AS helping,contact,rev,due FROM help WHERE phase='Open' OR owner=? OR helper=? ORDER BY created DESC", sid, sid, sid, sid).all()).results;
+    const id2 = u.searchParams.get("id");
+    const notes = id2 ? (await q("SELECT n.id,n.body,n.author=? AS own FROM notes n JOIN help h ON h.id=n.thread WHERE h.id=? AND (h.owner=? OR h.helper=?) ORDER BY n.id DESC LIMIT 100", sid, id2, sid, sid).all()).results.reverse() : [];
+    return result({ rows, notes });
+  }
+  if (req.method !== "POST" || req.headers.get("origin") !== u.origin || req.headers.get("content-type") !== "application/json") return reject();
+  const data = await req.json().catch(() => null);
+  if (!data) return reject();
+  const { action, id, item, spot, rev, body, contact } = data;
+  if (["post", "edit"].includes(action) && (!Number.isInteger(item) || item < 0 || item > 5 || ![0, 1, 2].includes(spot))) return reject();
+  if (action === "post") {
+    const key = crypto.randomUUID();
+    await q("INSERT INTO help(id,owner,item,spot,phase,created) VALUES(?,?,?,?,'Open',?)", key, sid, item, spot, Date.now()).run();
+    return result({ id: key });
+  }
+  if (typeof id !== "string" || !Number.isInteger(rev)) return reject();
+  const r = await q("SELECT * FROM help WHERE id=? AND rev=?", id, rev).first();
+  if (!r) return reject();
+  const owner = r.owner === sid, helper = r.helper === sid;
+  if (action === "message" && (owner || helper) && ["Accepted", "Arrived", "On loan"].includes(r.phase) && typeof body === "string" && body.trim() && body.length <= 500) {
+    const x = await q("INSERT INTO notes(thread,author,body) SELECT id,?,? FROM help WHERE id=? AND rev=?", sid, body.trim(), id, rev).run();
+    return x.meta.changes ? result({ id }) : reject();
+  }
+  const transition = {
+    edit: ["Open", owner, "Open"],
+    cancel: ["Open", owner, "Cancelled"],
+    offer: ["Open", !owner && ["Chat", "Masked demo"].includes(contact), "Offered"],
+    withdraw: ["Offered", helper, "Open"],
+    decline: ["Offered", owner, "Open"],
+    accept: ["Offered", owner, "Accepted"],
+    arrive: ["Accepted", helper, "Arrived"],
+    undo: ["Arrived", helper, "Accepted"],
+    receive: ["Arrived", owner, "On loan"],
+    return: ["On loan", helper, "Returned"]
+  };
+  if (!Object.hasOwn(transition, action)) return reject();
+  const [from, allowed, to] = transition[action];
+  if (!allowed || r.phase !== from) return reject();
+  const updated = await q(
+    "UPDATE help SET rev=rev+1,phase=?,helper=?,contact=?,item=?,spot=?,due=? WHERE id=? AND rev=?",
+    to,
+    to === "Open" ? null : action === "offer" ? sid : r.helper,
+    to === "Open" ? null : action === "offer" ? contact : r.contact,
+    action === "edit" ? item : r.item,
+    action === "edit" ? spot : r.spot,
+    action === "receive" ? Date.now() + [60, 120, 30, 60, 30, 1440][r.item] * 6e4 : r.due,
+    id,
+    rev
+  ).run();
+  return updated.meta.changes ? result({ id }) : reject();
+}
