@@ -4,21 +4,17 @@ const unique = (groups) => [...new Map(groups.flat().filter((r) => /^[A-Za-z0-9_
 const requireState = (ok) => {
   if (!ok) throw Error("This record changed. Refresh and try again.");
 };
-export function createService(uid, { add, watch, transact }) {
+export function createService(uid, { add, watch, transact, readContact, writeContact }) {
   const personal = (path, second) => [watch(path, "owner", uid), watch(path, second, uid)];
-  const messages = async (path) => (await watch(path + "/messages")).map((m, i) => ({ id: i + 1, body: m.body, created: stamp(m), own: m.author === uid, mine: m.author === uid }));
-  const postMessage = async (path, body) => ({ id: await add(path + "/messages", { body, author: uid }) });
   async function help(id, p) {
     if (!p) {
       const rows = unique(await Promise.all([...personal("fzHelp", "helper"), watch("fzHelp", "phase", "Open")])).map((r2) => ({ ...r2, mine: r2.owner === uid, helping: r2.helper === uid }));
-      const r = rows.find((x) => x.id === id);
-      const notes = r && (r.mine || r.helping) && ["Accepted", "Arrived", "On loan"].includes(r.phase) ? await messages("fzHelp/" + id) : [];
-      return { rows, notes };
+      return { rows };
     }
     const { action, rev, item, spot, contact, body } = p;
     if (action === "post") return { id: await add("fzHelp", { owner: uid, helper: null, item, spot, phase: "Open", rev: 0, contact: null, due: null }) };
     const path = "fzHelp/" + id;
-    if (action === "message") return postMessage(path, body);
+    if (action === "message") throw Error("Messages disabled");
     return transact(async (t) => {
       const r = await t.read(path), mine = r.owner === uid, helper = r.helper === uid;
       const changes = {
@@ -51,6 +47,26 @@ export function createService(uid, { add, watch, transact }) {
   }
   return async (url, opts = {}) => {
     const u = new URL(url, "https://fazza.invalid"), path = u.pathname.slice(5), p = opts.body ? JSON.parse(opts.body) : null, id = p?.id || u.searchParams.get("id");
+    if (path === "contact") {
+      const group = p?.group || u.searchParams.get("group");
+      requireState(["help","loan"].includes(group) && /^[A-Za-z0-9_-]+$/.test(id || ""));
+      const kind = group === "help" ? "fzHelp" : "fzLoans";
+      const r = await transact(t=>t.read(kind+"/"+id));
+      const other = r.owner===uid ? (group==="help"?r.helper:r.borrower) : r.owner;
+      const member = r.owner===uid || (group==="help"?r.helper:r.borrower)===uid;
+      const active = group==="help"?["Accepted","Arrived"].includes(r.phase):r.status==="Accepted"&&!r.received;
+      requireState(member && other && active);
+      const base=kind+"/"+id+"/contacts/";
+      if(p) {
+        requireState(typeof p.phone==="string" && (p.phone==="" || /^\+?[0-9]{8,15}$/.test(p.phone)));
+        await writeContact(base+uid,p.phone);
+        return Response.json({ok:true});
+      }
+      const own=(await readContact(base+uid))?.phone||"";
+      let otherPhone="";
+      if(own) { try { otherPhone=(await readContact(base+other))?.phone||""; } catch {} }
+      return Response.json({own:!!own,otherPhone});
+    }
     if (path === "help") return Response.json(await help(id, p));
     if (path === "market") return Response.json(p ? { id: await add("fzListings", { ...p, owner: uid, closed: false, active: null }) } : await market());
     if (path === "photo") {
@@ -58,12 +74,16 @@ export function createService(uid, { add, watch, transact }) {
       if (!r?.photo) return new Response(null, { status: 404 });
       return new Response(Uint8Array.from(atob(r.photo.split(",")[1]), (x) => x.charCodeAt(0)), { headers: { "Content-Type": "image/jpeg" } });
     }
-    if (path === "chat") {
-      const thread = "fzLoans/" + id;
-      if (p) return Response.json(await postMessage(thread, p.body));
-      const loan = (await market()).loans.find((r) => r.rid === id);
-      requireState(loan);
-      return Response.json({ ...loan, messages: (await messages(thread)).filter((m) => m.id > Number(u.searchParams.get("after"))) });
+    if (path === "chat") throw Error("Messages disabled");
+    if (path === "handoff") {
+      return Response.json(await transact(async t=>{
+        const key="fzLoans/"+id, r=await t.read(key);
+        requireState(r.status==="Accepted");
+        if(p.action==="arrive"){requireState(r.owner===uid&&!r.arrived&&!r.received);t.update(key,{arrived:true});}
+        else if(p.action==="receive"){requireState(r.borrower===uid&&r.arrived&&!r.received);t.update(key,{received:true});}
+        else throw Error("Unknown action");
+        return {id};
+      }));
     }
     const result = await transact(async (t) => {
       const loan = path === "decision" ? await t.read("fzLoans/" + id) : null;

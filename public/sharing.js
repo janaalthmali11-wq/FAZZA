@@ -1,3 +1,4 @@
+import {mountContact} from "./contact.js";
 import {sessionFetch} from "./cloud.js";
 let current, selected, thread;
 const esc = (s) =>
@@ -60,7 +61,7 @@ export function mount({
   const ctx = (current = { active: true }),
     $ = (s) => root.querySelector(s);
   const go = (name, id) => {
-    if (name === "chat") thread = id;
+    if (name === "loanDetail") thread = id;
     draw(name);
   };
   function fail(e) {
@@ -120,6 +121,7 @@ export function mount({
       await work();
     } catch (e) {
       fail(e);
+      if (page === "lend" && ctx.active) $("#validation").textContent = "Could not publish. Check your connection and try again; your entries are preserved.";
     } finally {
       btn.disabled = false;
     }
@@ -133,62 +135,19 @@ export function mount({
     if (!ctx.active || busy || document.hidden) return;
     busy = true;
     try {
-      if (page === "chat") {
-        const v = version,
-          d = await call("chat?id=" + thread + "&after=" + last);
-        if (!ctx.active || v !== version) return;
-        const can = ["Pending", "Accepted"].includes(d.status);
-        $("#meta").innerHTML =
-          "<small>" +
-          (d.mine
-            ? "Borrower · You are lending"
-            : "Lender · You are borrowing") +
-          "</small><br>" +
-          item(d) +
-          "<br><strong>" +
-          esc(d.status) +
-          "</strong>";
-        const controls =
-          d.mine && d.status === "Pending"
-            ? '<div class="duo">' +
-              action("Accept", "Accepted", "primary") +
-              action("Decline", "Declined") +
-              "</div>"
-            : d.mine && d.status === "Accepted"
-              ? action("Confirm return", "Returned")
-              : "";
-        if (cache !== controls) {
-          $("#choices").innerHTML = controls;
-          cache = controls;
-        }
-        $("#composer").hidden = !can;
-        $("#status").textContent = can
-          ? "Agree on pickup and return here. Avoid private contact details."
-          : "This conversation is read-only.";
-        const history = $("#history"),
-          bottom =
-            history.scrollTop + history.clientHeight >=
-            history.scrollHeight - 45;
-        for (const m of d.messages) {
-          if (m.id <= last) continue;
-          const msg = document.createElement("div");
-          msg.className = m.mine ? "bubble own" : "bubble";
-          msg.innerHTML =
-            '<div dir="auto">' +
-            esc(m.body) +
-            "</div><small>" +
-            (m.mine ? "You" : d.mine ? "Borrower" : "Lender") +
-            " · " +
-            new Date(m.created).toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-            }) +
-            "</small>";
-          history.append(msg);
-          last = m.id;
-        }
-        if (bottom) history.scrollTop = history.scrollHeight;
-        $("#empty").hidden = last !== 0;
+      if (page === "loanDetail") {
+        const d=(await call("market")).loans.find(x=>x.rid===thread);
+        if(!ctx.active)return;
+        if(!d){$("#meta").textContent="Request unavailable.";return;}
+        if(ctx.lastReceived===false&&d.received&&d.mine){draw("celebration");return;}
+        ctx.lastReceived=!!d.received;
+        $("#meta").innerHTML=item(d)+"<br><strong>"+esc(d.status)+"</strong>";
+        const controls=d.mine && d.status==="Pending"?'<div class="duo">'+action("Accept","Accepted","primary")+action("Decline","Declined")+"</div>":d.status==="Accepted"?(d.received?button("View celebration","celebration")+(d.mine?action("Confirm return","Returned"):""):d.mine&&!d.arrived?action("I arrived","arrive","primary"):!d.mine&&d.arrived?action("Confirm item received","receive","primary"):""):"";
+        if(cache!==controls){$("#choices").innerHTML=controls;cache=controls;}
+        const target=$("#private-contact");
+        if(d.status==="Accepted"&&!d.received){target.hidden=false;mountContact(target,"loan",thread);}
+        else{target.hidden=true;target.innerHTML="";delete target.dataset.ready;}
+        $("#status").textContent=d.received?"Item handoff confirmed.":d.arrived?"The lender has arrived.":d.status==="Accepted"?"Meet at the campus pickup point shown above.":"Contact options become available after acceptance.";
       } else {
         const d = await call("market");
         if (!ctx.active) return;
@@ -198,12 +157,12 @@ export function mount({
             .map((o) =>
               card(
                 o,
-                "chat:" + o.rid,
+                "loan:" + o.rid,
                 (o.mine ? "Lending" : "Borrowing") +
                   " · " +
                   o.status +
                   " · " +
-                  (o.last ? "Open chat · "+o.last : "Open chat"),
+                  "View request",
               ),
             )
             .join("");
@@ -242,12 +201,12 @@ export function mount({
               )
               .join("") +
             primary("Offer another item", "lend");
-        if (page === "track" || page === "inbox")
+        if (page === "track")
           out =
             (page === "track" ? "<h2>Campus requests</h2>" : "") +
-            (loanCards(d.loans.filter((o) => page === "inbox" || !o.mine)) ||
+            (loanCards(d.loans.filter((o) => !o.mine)) ||
               box(
-                "No conversations yet. Request a student’s item or receive a request to start a chat.",
+                "No requests yet. Browse campus offers.",
               )) +
             button("Borrow an item", "borrow");
         if (cache !== out || !root.children.length) {
@@ -257,8 +216,8 @@ export function mount({
       }
     } catch (e) {
       if (ctx.active) {
-        if (!cache && page !== "chat") root.textContent = "Could not load live data. Retrying…";
-        else if (page === "chat") $("#status").textContent = "Reconnecting…";
+        if (!cache && page !== "loanDetail") root.textContent = "Could not load live data. Retrying…";
+        else if (page === "loanDetail") $("#status").textContent = "Reconnecting…";
       }
     } finally {
       busy = false;
@@ -267,7 +226,7 @@ export function mount({
   function loop() {
     if (!ctx.active) return;
     refresh();
-    ctx.timer = setTimeout(loop, page === "chat" ? 2000 : 5000);
+    ctx.timer = setTimeout(loop, page === "loanDetail" ? 2000 : 5000);
   }
   root.onclick = (e) => {
     const btn = e.target.closest("[data-do]");
@@ -277,11 +236,14 @@ export function mount({
       selected = offers.find((o) => o.id === key);
       return draw("listing");
     }
-    if (a === "chat") return go("chat", key);
+    if (a === "loan") return go("loanDetail", key);
     run(btn, async () => {
       if (a === "request") {
         const r = await call("request", { id: selected.id });
-        if (ctx.active) go("chat", r.id);
+        if (ctx.active) go("loanDetail", r.id);
+      } else if (a === "arrive" || a === "receive") {
+        await call("handoff",{id:thread,action:a});
+        if(ctx.active){if(a==="receive")draw("celebration");else refresh();}
       } else if (a === "close") {
         if (confirm("Withdraw this offer and close pending requests?")) {
           await call("close", { id: key });
@@ -313,30 +275,14 @@ export function mount({
           esc(selected.details) +
           "</p>",
       ) +
-      "<p>Sending a request opens a private chat with the lender.</p>" +
-      action("Send request & chat", "request", "primary") +
+      "<p>The lender can accept your request. You can then choose contact options.</p>" +
+      action("Send request", "request", "primary") +
       button("Choose another item", "borrow");
     photos(); return;
   }
-  if (page === "chat") {
-    root.innerHTML =
-      '<div id="meta" class="panel">Opening conversation…</div><div id="choices"></div><small id="status" role="status"></small><div id="history" role="log" aria-label="Conversation" aria-live="polite"><p id="empty">Start the conversation</p></div><form id="composer" hidden><textarea dir="auto" maxlength="500" required aria-label="Message" placeholder="Write a message…"></textarea><button class="primary">Send</button></form>';
-    $("#composer").onsubmit = (e) => {
-      e.preventDefault();
-      const input = $("textarea"),
-        body = input.value.trim();
-      if (!body || $("#composer button").disabled) return;
-      run($("#composer button"), async () => {
-        await call("chat", { id: thread, body });
-        if (ctx.active) {
-          if (input.value.trim() === body) input.value = "";
-          $("#history").scrollTop = $("#history").scrollHeight;
-          refresh();
-        }
-      });
-    };
-    loop();
-    return;
+  if (page === "loanDetail") {
+    root.innerHTML='<div id="meta" class="panel">Opening request…</div><div id="choices"></div><small id="status" role="status"></small><div id="private-contact" hidden></div>'+button("Back to Home","home");
+    loop(); return;
   }
   if (page !== "lend") {
     root.textContent = "Loading…";
@@ -344,7 +290,7 @@ export function mount({
     return;
   }
   root.innerHTML =
-    '<p>Share an item with students who can access Fazza.</p><form novalidate><label>Item<select name="type" required><option value="">Select an item</option><option>Charger</option><option>Calculator</option><option>Umbrella</option><option>Textbook</option><option>Pen</option><option>Other</option></select></label><label hidden>Item name<input name="custom" maxlength="48" dir="auto"></label><label>Description<textarea name="details" maxlength="220" dir="auto" required placeholder="Condition, model or useful details"></textarea></label><label>Building & pickup point<input name="place" maxlength="64" required dir="auto" placeholder="Building B · library desk"></label><label>Loan duration<select name="duration" required><option value="">Choose duration</option><option>30 minutes</option><option>1 hour</option><option>2 hours</option><option>4 hours</option><option>1 day</option><option>3 days</option><option>1 week</option></select></label><label>Photo (optional)<input type="file" accept="image/*"></label><img id="preview" hidden alt="Item preview"><small>Use only an item photo. Avoid personal information. Offers are visible to other app users.</small><div role="alert" id="validation"></div><button class="primary">Publish offer</button></form>' +
+    '<p>Share an item with students who can access Fazza.</p><p class="required-note">Fields marked <strong>*</strong> are required.</p><form novalidate><label>Item <span class="required-mark" aria-hidden="true">*</span><select name="type" required><option value="">Select an item</option><option>Charger</option><option>Calculator</option><option>Umbrella</option><option>Textbook</option><option>Pen</option><option>Other</option></select></label><label hidden>Item name <span class="required-mark" aria-hidden="true">*</span><input name="custom" maxlength="48" dir="auto"></label><label>Description <span class="required-mark" aria-hidden="true">*</span><textarea name="details" maxlength="220" dir="auto" required placeholder="Condition, model or useful details"></textarea></label><label>Building & pickup point <span class="required-mark" aria-hidden="true">*</span><input name="place" maxlength="64" required dir="auto" placeholder="Building B · library desk"></label><label>Loan duration <span class="required-mark" aria-hidden="true">*</span><select name="duration" required><option value="">Choose duration</option><option>30 minutes</option><option>1 hour</option><option>2 hours</option><option>4 hours</option><option>1 day</option><option>3 days</option><option>1 week</option></select></label><label>Photo (optional)<input type="file" accept="image/*"></label><img id="preview" hidden alt="Item preview"><small>Use only an item photo. Avoid personal information. Offers are visible to other app users.</small><div role="alert" id="validation"></div><button class="primary">Publish offer</button></form>' +
     button("Cancel", "home");
   const f = $("form"),
     fields = f.elements,
@@ -356,6 +302,7 @@ export function mount({
   function missing() {
     return [...fields].find((x) => x.required && !x.value.trim());
   }
+  const fieldNames = {type:"item type",custom:"item name",details:"description",place:"building and pickup point",duration:"loan duration"};
   function guide(el, msg) {
     if (!el) return;
     el.setAttribute("aria-describedby", "validation");
@@ -368,7 +315,7 @@ export function mount({
       const el = missing();
       if (el) {
         log("hesitation", 12);
-        guide(el, "Complete the highlighted field to continue.");
+        guide(el, "Next: enter or select the " + fieldNames[el.name] + ".");
       }
     }, 12000);
   }
@@ -377,7 +324,10 @@ export function mount({
     custom.parentElement.hidden = type.value !== "Other";
     custom.required = type.value === "Other";
     f.querySelectorAll(".guided").forEach((x) => x.classList.remove("guided"));
-    e.target.removeAttribute("aria-invalid");
+    for (const field of f.querySelectorAll("[aria-invalid], [aria-describedby=validation]")) {
+      field.removeAttribute("aria-invalid");
+      field.removeAttribute("aria-describedby");
+    }
     $("#validation").textContent = "";
     dwell();
   };
@@ -402,7 +352,7 @@ export function mount({
     if (el) {
       count++;
       log(count === 1 ? "invalid" : "repeated error", count);
-      guide(el, "Please complete the highlighted field.");
+      guide(el, "Please enter or select the " + fieldNames[el.name] + ".");
       el.setAttribute("aria-invalid", "true");
       el.focus();
       if (count === 3 && !document.body.classList.contains("hc"))

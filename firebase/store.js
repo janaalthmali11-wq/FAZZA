@@ -1,11 +1,11 @@
 import { initializeApp } from "firebase/app";
-import { getAuth, signInAnonymously } from "firebase/auth";
+import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword } from "firebase/auth";
 import { getFirestore, collection, doc, query, where, orderBy, getDocFromServer, getDocsFromServer, limit, onSnapshot, setDoc, addDoc, runTransaction, serverTimestamp } from "firebase/firestore";
 import { createService } from "./service.js";
-export async function start(config) {
+export async function start(config, credentials) {
   const app = initializeApp(config), auth = getAuth(app);
   await auth.authStateReady();
-  const user = auth.currentUser || (await signInAnonymously(auth)).user;
+  const user = (await (credentials.register ? createUserWithEmailAndPassword : signInWithEmailAndPassword)(auth, credentials.email, credentials.password)).user;
   const db = getFirestore(app), uid = user.uid;
   const profile = doc(db, "fzProfiles", uid);
   const prior = await getDocFromServer(profile);
@@ -38,6 +38,8 @@ export async function start(config) {
   }
   const service = createService(uid, {
     watch,
+    readContact: async path => (await getDocFromServer(doc(db,path))).data(),
+    writeContact: (path,phone) => setDoc(doc(db,path),{phone,at:serverTimestamp()}),
     add: async (path, obj) => (await addDoc(collection(db, path), { ...obj, at: serverTimestamp() })).id,
     transact: (fn) => runTransaction(db, async (t) => fn({
       read: async (path) => {
@@ -57,6 +59,8 @@ export async function start(config) {
   let writes = Promise.resolve();
   return {
     request: service,
+    signOut: async () => { for(const f of feeds.values()) f.unsubscribe(); await auth.signOut(); },
+    metric: (event) => setDoc(doc(db, "fzUxMetrics", event.id), { ...event, at: serverTimestamp() }),
     load: async () => prior.data()?.state,
     save: (state) => setDoc(profile, { state, at: serverTimestamp() }),
     record: (e) => {

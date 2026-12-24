@@ -485,3 +485,38 @@ body.still *{animation:none!important;transition:none!important;scroll-behavior:
   overflow-wrap: normal;
   word-break: normal;
 }
+
+/* Phase 4: explicit selection, request status and required-field feedback. */
+.meeting-options { display:grid; gap:10px; }
+.meeting-choice { display:flex; align-items:center; gap:12px; border:2px solid var(--line); background:var(--card); font-weight:400; }
+.meeting-choice[aria-pressed=true] { border-color:var(--brand); background:var(--mint); box-shadow:inset 0 0 0 1px var(--brand); }
+.selection-dot { width:25px; height:25px; flex:none; display:grid; place-items:center; border:2px solid var(--brand); border-radius:50%; color:var(--on); font-weight:700; }
+.meeting-choice[aria-pressed=true] .selection-dot { background:var(--brand); }
+.request-card { align-items:center; }
+.request-card .request-info { min-width:0; overflow-wrap:anywhere; display:grid; gap:4px; }
+.request-card .request-info small { display:block; line-height:1.35; }
+.request-card .request-meta { display:flex; align-items:center; flex-wrap:wrap; gap:5px 8px; }
+.status-pill { font-size:.75rem; line-height:1.4; padding:4px 8px; border-radius:20px; color:#174f3e; background:#d9f4e8; border:1px solid #80ad9e; }
+.status-pill[data-phase=Pending], .status-pill[data-phase=Offered] { color:#69430b; background:#fff2cb; border-color:#c6a359; }
+.status-pill[data-phase=Cancelled], .status-pill[data-phase=Returned] { color:#354c47; background:#e9eeeb; border-color:#a7bab4; }
+.hc .status-pill { color:var(--ink); background:var(--card); border-color:var(--brand); }
+.required-mark { color:var(--err); display:inline; }
+#live label:has(.required-mark) { display:block; }
+#live label:has(.required-mark) :is(input,select,textarea) { display:block; margin-top:7px; }
+.required-note { font-size:14px; }
+#live [aria-invalid=true] { border-color:var(--err); }
+body.hc { --brand:#ffed59; --bg:#000; }
+.analytics-consent { display:flex; align-items:flex-start; gap:10px; font-size:14px; font-weight:400; }
+.analytics-consent input { width:22px; height:22px; min-height:22px; flex:none; accent-color:var(--brand); }
+.request-card > [aria-hidden=true] { flex:none; }
+.meeting-choice .selection-dot { flex:none; }
+#feedback-error { color:var(--err); }
+#help-count { display:inline-block; margin-top:6px; color:var(--brand); font-weight:700; }
+.login-intro{text-align:center;display:grid;justify-items:center;gap:10px;padding:12px 0}
+.login-intro img{border-radius:15px}
+#auth-error{color:var(--err);font-weight:600}
+.celebrate{text-align:center;border-radius:24px;padding:32px 16px;background:var(--mint);display:grid;justify-items:center;gap:18px}
+.celebrate-icon{width:90px;height:90px;border-radius:50%;display:grid;place-items:center;background:var(--brand);color:var(--on);font-size:47px;font-weight:bold}
+.contact-panel{gap:12px}
+.contact-panel h2{font-size:20px}
+.contact-status{overflow-wrap:anywhere}

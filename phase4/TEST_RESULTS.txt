@@ -1,0 +1,11 @@
+
+> test
+> node firebase/test.mjs && node verify.mjs && node phase4/test.mjs && node phase4/dashboard-test.mjs && node phase4/auth-contact-test.mjs
+
+PASS: Firestore service logic using an in-memory fixture, without remote access or rules execution
+PASS: listings, disabled chat, authorization, conflicts, returns, declines, withdrawals
+PASS: edit, offer, accept, disabled messages, arrival, undo, single receipt, return, decline, withdrawal, cancellation
+PASS: telemetry opt-in, allowlisted event fields, attempt grouping, timing, abandonments, friction counts, SUS, mock metrics, and rule-text checks (not a rules emulator).
+PASS: all modified browser JS modules parse.
+PASS: dashboard mocked Firebase sign-in and query, access-denied handling, and strict mock/live separation.
+PASS: local HTTP sign-up, password verification, account isolation, logout, mutual consent, revocation, contact expiry, arrival and receipt for two flows.
