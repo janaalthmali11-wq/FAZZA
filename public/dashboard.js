@@ -1,45 +1,53 @@
-import {summarize,mockEvents} from "./dashboard-metrics.js";
-const $=id=>document.getElementById(id), fmt=(v,suffix="")=>v==null?"—":Math.round(v*10)/10+suffix;
-let mode="mock", token=null, timer=null, epoch=0, loading=false;
-function render(events){
- const x=summarize(events);
- $("completion").textContent=fmt(x.rate,"%"); $("time").textContent=fmt(x.seconds," s"); $("sus").textContent=fmt(x.sus);
- $("attempts").textContent=x.complete+" / "+x.resolved+" resolved · "+x.started+" started";
- $("sus-count").textContent=x.susCount+" responses · out of 100";
- for(const k of ["repeat","hesitate","auto","manual"]) $(k).textContent=x[k];
- $("errors").textContent=x.errors+" first errors";
- $("drop").innerHTML=x.drop.map(d=>'<div class="drop-row"><span>'+d.label+' <small>('+d.exits+'/'+d.views+')</small></span><strong>'+fmt(d.rate,"%")+'</strong><div class="track"><b style="width:'+(d.rate||0)+'%"></b></div></div>').join("");
- const total=x.feedback.reduce((a,b)=>a+b,0), colors=["#21836a","#d7a742","#b45245"], names=["Positive","Neutral","Negative"], counts=[...x.feedback].reverse();
- $("sentiment-bar").innerHTML=counts.map((n,i)=>'<span style="background:'+colors[i]+';width:'+(total?n/total*100:0)+'%"></span>').join("");
- $("sentiment-legend").innerHTML=counts.map((n,i)=>'<div><span><i class="dot" style="background:'+colors[i]+'"></i>'+names[i]+'</span><strong>'+n+'</strong></div>').join("");
- $("feedback-count").textContent=total+" submitted ratings";
+import {monitorConnection} from './firestore.js?v=28';
+import {summarizeMetrics} from './ux-metrics.js?v=28';
+const $=id=>document.getElementById(id);
+let connection,unsub,session=0;
+const set=(id,val)=>{$(id).textContent=val};
+const names={needs:'Item choice',location:'Meeting point',reviewNeed:'Review',lend:'Offer form'};
+const fmt=(value,suffix='')=>value===null?'—':value.toFixed(1)+suffix;
+function setStatus(s,type=''){set('status',s);$('status').className='tag '+type}
+function evaluate(id,value,normal,normalText,reviewText){
+ const card=$(id+'-card'),state=$(id+'-state');card.classList.toggle('alert',value!==null&&!normal);
+ state.className='stat '+(value===null?'':normal?'good':'bad');state.textContent=value===null?'No data yet':normal?normalText:reviewText
 }
-function select(next){epoch++;clearTimeout(timer);token=null;mode=next;$("mock").classList.toggle("active",next==="mock");$("live").classList.toggle("active",next==="live");$("auth").hidden=next==="mock";$("login").reset();render(next==="mock"?mockEvents():[]);$("scope").textContent=next==="mock"?"Illustrative sample data · not actual student results":"Firebase · opt-in Phase 4 events · last 30 days";$("notice").textContent=next==="mock"?"Demo mode · All numbers below are simulated.":"Sign in to view real data. No mock numbers are shown."; $("updated").textContent=next==="mock"?"Sample dataset":"Not connected";}
-async function config(){const r=await fetch("cloud-config.json",{cache:"no-store"});if(!r.ok)throw Error("Configuration unavailable");return r.json();}
-async function refresh(stamp){
- if(stamp!==epoch||!token)return;
- try {
-  const c=await config(), since=new Date(Date.now()-30*864e5).toISOString();
-  const endpoint="https://firestore.googleapis.com/v1/projects/"+encodeURIComponent(c.projectId)+"/databases/(default)/documents:runQuery";
-  const r=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:JSON.stringify({structuredQuery:{from:[{collectionId:"fzUxMetrics"}],where:{fieldFilter:{field:{fieldPath:"at"},op:"GREATER_THAN_OR_EQUAL",value:{timestampValue:since}}},orderBy:[{field:{fieldPath:"at"},direction:"DESCENDING"}],limit:5000}})});
-  if(stamp!==epoch)return;
-  if(!r.ok)throw Error(r.status===403?"Access denied: check monitor allowlist and Phase 4 rules.":r.status===401?"Sign-in expired. Sign in again.":"Firebase query failed.");
-  const docs=(await r.json()).filter(x=>x.document).map(x=>x.document.fields);
-  if(stamp!==epoch)return;
-  render(docs.map(f=>({kind:f.kind?.stringValue,screen:f.screen?.stringValue,attempt:f.attempt?.stringValue,value:Number(f.value?.integerValue??f.value?.doubleValue)})));
-  $("notice").textContent=docs.length===5000?"Live Firebase · latest 5,000 events only (sample capped).":docs.length?"Live Firebase · "+docs.length+" events · refreshes every 15 seconds.":"Live Firebase connected · no opt-in events yet. Run a test after enabling analytics.";
-  $("updated").textContent="Updated "+new Date().toLocaleTimeString(); $("auth").hidden=true;
-  timer=setTimeout(()=>refresh(stamp),15000);
- }catch(e){if(stamp!==epoch)return;token=null;render([]);$("notice").textContent=e.message;$("auth").hidden=false;$("updated").textContent="Disconnected";}
+function render(records,cached){
+ const m=summarizeMetrics(records),best=m.exits.filter(x=>x.rate!==null).sort((a,b)=>b.rate-a.rate)[0];
+ setStatus(cached?'Cached · awaiting server':'LIVE · Cloud Firestore',cached?'':'live');
+ set('sample',m.documents+' event documents · '+m.started+' started forms · '+m.active+' unfinished / active · '+(cached?'Cached snapshot':'Updated '+new Date().toLocaleTimeString()));
+ set('completion',fmt(m.completion,'%'));set('completion-detail',m.completed+' completed / '+(m.completed+m.abandoned)+' resolved forms');evaluate('completion',m.completion,m.completion>90,'Normal >90%','Review ≤90%');
+ set('mean',fmt(m.mean,'s'));set('mean-detail',m.completed+' completed forms');evaluate('mean',m.mean,m.mean<=120,'Normal ≤120s','Review >120s');
+ set('drop',fmt(best?.rate??null,'%'));set('drop-detail',best?names[best.screen]+' · '+best.drop+'/'+best.settled+' settled visits':'No resolved screen visits');evaluate('drop',best?.rate??null,best?.rate<10,'Normal <10%','Review ≥10%');
+ set('sus',fmt(m.rollingSus));set('sus-detail',m.susN+' latest distinct evaluations (max 10)');evaluate('sus',m.rollingSus,m.rollingSus>=80,'Normal ≥80','Review <80');
+ $('exits').replaceChildren();for(const e of [...m.exits].sort((a,b)=>(b.rate??-1)-(a.rate??-1))){
+  const row=document.createElement('div');row.className='row';
+  const name=document.createElement('span');name.textContent=names[e.screen];
+  const track=document.createElement('div');track.className='track';const bar=document.createElement('div');bar.className='bar'+(e.rate>=10?' alert':'');bar.style.width=(e.rate??0)+'%';track.append(bar);
+  const val=document.createElement('span');val.className='num';val.textContent=fmt(e.rate,'%');val.title=e.drop+' exits / '+e.settled+' settled visits';row.append(name,track,val);$('exits').append(row)
+ }
+ for(const k of ['repeat','hesitate','autoContrast','manualContrast'])set(k,m[k]);
+ for(const [i,id] of ['pos','neutral','neg'].entries())$(id).style.width=(m.ratingN?100*m.ratingCounts[i]/m.ratingN:0)+'%';
+ set('feedback',m.ratingN?'Positive '+m.ratingCounts[0]+' · Neutral '+m.ratingCounts[1]+' · Negative '+m.ratingCounts[2]+' · '+m.ratingN+' ratings':'No optional feedback received yet.');
+ const alerts=[];if(m.completion!==null&&m.completion<=90)alerts.push('Completion at or below the 90% target.');if(m.mean!==null&&m.mean>120)alerts.push('Mean time exceeds 120 seconds.');if(best?.rate>=10)alerts.push('Investigate exits at '+names[best.screen]+'.');if(m.rollingSus!==null&&m.rollingSus<80)alerts.push('Rolling SUS below proposed benchmark of 80.');if(m.threeInvalid)alerts.push(m.threeInvalid+' attempt(s) with at least 3 invalid submissions.');if(m.hesitate)alerts.push('Review 12-second hesitation signals.');if(m.repeatedAuto)alerts.push('Repeated auto contrast within '+m.repeatedAuto+' attempt(s).');if(m.ratingN&&m.ratingCounts[2]/m.ratingN>=.2)alerts.push('Negative feedback at or above 20%.');
+ $('priorities').replaceChildren();for(const msg of alerts.length?alerts:[m.documents?'No threshold alerts in the current sample.':'Waiting for consented testing events.']){const p=document.createElement('p');p.className='muted';p.textContent=msg;$('priorities').append(p)}
 }
-$("mock").onclick=()=>select("mock");$("live").onclick=()=>select("live");
-$("login").onsubmit=async e=>{
- e.preventDefault(); if(loading)return; loading=true;const stamp=epoch; const form=e.target, d=new FormData(form), btn=form.querySelector("button");btn.disabled=true;$("notice").textContent="Connecting…";
+async function reset(msg=''){
+ ++session;unsub?.();unsub=undefined;
+ $('dashboard').hidden=true;$('logout').hidden=true;
+ await connection?.logout().catch(()=>{});
+ $('signin').hidden=false;setStatus(msg?'Access unavailable':'Monitor sign-in required',msg?'fail':'');set('login-error',msg);$('password').value='';$('login-button').disabled=false
+}
+$('logout').onclick=()=>reset();
+$('login').onsubmit=async e=>{
+ e.preventDefault();$('login-button').disabled=true;set('login-error','');setStatus('Connecting…');
  try{
-  const c=await config(), r=await fetch("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key="+encodeURIComponent(c.apiKey),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email:d.get("email"),password:d.get("password"),returnSecureToken:true})});
-  if(stamp!==epoch)return;
-  if(!r.ok)throw Error("Sign-in failed. Check the monitor account and Email/Password provider.");
-  const result=await r.json(); if(stamp!==epoch)return; token=result.idToken; form.reset(); await refresh(stamp);
- }catch(e){if(stamp===epoch){token=null;$("notice").textContent=e.message;}}finally{loading=false;btn.disabled=false;}
+  if(!connection){const result=await fetch('./cloud-config.json',{cache:'no-store'});if(!result.ok)throw Error();const config=await result.json();connection=await monitorConnection(config)}
+  await connection.login($('email').value.trim(),$('password').value);$('password').value='';
+  const token=++session;
+  unsub=connection.listen(({records,cached})=>{
+   if(token!==session)return;
+   // Do not reveal cached data before the server confirms access.
+   if(cached&&$('dashboard').hidden){setStatus('Authorizing monitor…');return}
+   $('signin').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;render(records,cached)
+  },err=>{if(token===session)reset(err.code==='permission-denied'?'This account is not an authorized monitor. Ask the Firebase project owner to add its UID to the monitors collection.':'Could not read Firestore metrics. Check connectivity and rules.')});
+ }catch(e){await reset('Sign-in failed. Check your monitor email and password.')}
 };
-select("mock");

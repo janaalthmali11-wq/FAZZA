@@ -46,7 +46,7 @@ export default {
     if (!key || req.method !== "POST" || req.headers.get("origin") !== u.origin || req.headers.get("content-type") !== "application/json")
       return reject();
     const raw = await req.text();
-    if (raw.length > 4096) return reject();
+    if (raw.length > (p === "/api/profile" ? 128000 : 4096)) return reject();
     let o;
     try {
       o = JSON.parse(raw);
@@ -59,6 +59,8 @@ export default {
         return reject();
       await db.prepare("INSERT OR IGNORE INTO events(sid,eid,payload) VALUES(?,?,?)").bind(sid, o.id, raw).run();
     } else if (p === "/api/profile") {
+      if (o.name !== undefined && (typeof o.name !== "string" || o.name.length > 128)) return reject();
+      if (o.avatar !== undefined && (typeof o.avatar !== "string" || o.avatar.length > 120000 || (o.avatar && !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(o.avatar)))) return reject();
       if (!Array.isArray(o.borrow) || o.borrow.some((i) => ![0, 1, 2].includes(i)) || !o.replies || !["", "listed", "available", "reserved"].includes(o.offer))
         return reject();
       await db.prepare(
@@ -104,7 +106,7 @@ async function market(req, u, sid, db, result) {
       sid
     );
     const loans = await all(
-      "SELECT " + fields + ",r.id AS rid,r.arrived,r.received," + status + " AS status FROM loans r JOIN listings l ON r.listing=l.id WHERE l.owner=? OR r.borrower=? ORDER BY r.rowid DESC LIMIT 100",
+      "SELECT " + fields + ",r.id AS rid," + status + " AS status,(SELECT body FROM chat WHERE loan=r.id ORDER BY id DESC LIMIT 1) AS last FROM loans r JOIN listings l ON r.listing=l.id WHERE l.owner=? OR r.borrower=? ORDER BY coalesce((SELECT max(id) FROM chat WHERE loan=r.id),0) DESC,r.rowid DESC LIMIT 100",
       sid,
       sid,
       sid
@@ -166,7 +168,7 @@ async function market(req, u, sid, db, result) {
       sid
     );
     return ok ? result({ id: rid }) : error(
-      "This item is unavailable or already requested. Check My requests.",
+      "This item is unavailable or already requested. Check Messages.",
       409
     );
   }
@@ -203,51 +205,82 @@ async function market(req, u, sid, db, result) {
       return error("Already reserved.", 409);
     return result(await read());
   }
+  if (path === "chat") {
+    if (!get) {
+      if (!valid(data.body, 500) || !["Pending", "Accepted"].includes(info.status))
+        return error("This chat is closed or the message is empty.");
+      await run(
+        "INSERT INTO chat(loan,sender,body,created) VALUES(?,?,?,?)",
+        id,
+        sid,
+        data.body.trim(),
+        Date.now()
+      );
+    }
+    const after = Math.max(0, Number(u.searchParams.get("after")) || 0);
+    const messages = await all(
+      "SELECT id,sender=? AS mine,body,created FROM chat WHERE loan=? AND id>? ORDER BY id LIMIT 100",
+      sid,
+      id,
+      after
+    );
+    return result({ ...info, messages });
+  }
   return error();
 }
 async function help(req, u, sid, db, result, reject) {
   const q = (sql, ...args) => db.prepare(sql).bind(...args);
   if (req.method === "GET") {
-    const rows = (await q("SELECT id,item,spot,phase,owner=? AS mine,helper=? AS helping,contact,rev,due,created FROM help WHERE phase='Open' OR owner=? OR helper=? ORDER BY created DESC", sid, sid, sid, sid).all()).results;
-    return result({ rows });
+    const rows = (await q("SELECT id,item,spot,phase,owner=? AS mine,helper=? AS helping,contact,rev,due,durationMinutes,chargerType FROM help WHERE phase='Open' OR owner=? OR helper=? ORDER BY created DESC", sid, sid, sid, sid).all()).results;
+    const id2 = u.searchParams.get("id");
+    const notes = id2 ? (await q("SELECT n.id,n.body,n.author=? AS own FROM notes n JOIN help h ON h.id=n.thread WHERE h.id=? AND (h.owner=? OR h.helper=?) ORDER BY n.id DESC LIMIT 100", sid, id2, sid, sid).all()).results.reverse() : [];
+    return result({ rows, notes });
   }
   if (req.method !== "POST" || req.headers.get("origin") !== u.origin || req.headers.get("content-type") !== "application/json") return reject();
   const data = await req.json().catch(() => null);
   if (!data) return reject();
-  const { action, id, item, spot, rev, body, contact } = data;
-  if (["post", "edit"].includes(action) && (!Number.isInteger(item) || item < 0 || item > 5 || ![0, 1, 2].includes(spot))) return reject();
+  const { action, id, item, spot, rev, body, contact, durationMinutes, chargerType } = data;
+  if (["post", "edit"].includes(action) && (!Number.isInteger(item) || item < 0 || item > 7 || ![0, 1, 2].includes(spot))) return reject();
+  if (["post","edit"].includes(action) && ((durationMinutes!==undefined && ![30,60,120].includes(durationMinutes)) || (chargerType!==undefined && (item!==0 || !["USB-C","Lightning"].includes(chargerType)))))return reject();
   if (action === "post") {
     const key = crypto.randomUUID();
-    await q("INSERT INTO help(id,owner,item,spot,phase,created) VALUES(?,?,?,?,'Open',?)", key, sid, item, spot, Date.now()).run();
+    await q("INSERT INTO help(id,owner,item,spot,phase,created,durationMinutes,chargerType) VALUES(?,?,?,?,'Open',?,?,?)", key, sid, item, spot, Date.now(),durationMinutes??null,chargerType??null).run();
     return result({ id: key });
   }
   if (typeof id !== "string" || !Number.isInteger(rev)) return reject();
   const r = await q("SELECT * FROM help WHERE id=? AND rev=?", id, rev).first();
   if (!r) return reject();
   const owner = r.owner === sid, helper = r.helper === sid;
+  if (action === "message" && (owner || helper) && ["Accepted", "Arrived", "Handoff", "On loan"].includes(r.phase) && typeof body === "string" && body.trim() && body.length <= 500) {
+    const x = await q("INSERT INTO notes(thread,author,body) SELECT id,?,? FROM help WHERE id=? AND rev=?", sid, body.trim(), id, rev).run();
+    return x.meta.changes ? result({ id }) : reject();
+  }
   const transition = {
     edit: ["Open", owner, "Open"],
-    cancel: ["Open", owner, "Cancelled"],
-    offer: ["Open", !owner && ["Chat", "Masked demo", "Meeting"].includes(contact), "Offered"],
+    cancel: [r.phase, owner && ["Open","Offered","Accepted","Arrived","Handoff"].includes(r.phase), "Cancelled"],
+    offer: ["Open", !owner && ["Chat", "Masked demo"].includes(contact), "Offered"],
     withdraw: ["Offered", helper, "Open"],
     decline: ["Offered", owner, "Open"],
     accept: ["Offered", owner, "Accepted"],
     arrive: ["Accepted", helper, "Arrived"],
     undo: ["Arrived", helper, "Accepted"],
-    receive: ["Arrived", owner, "On loan"],
+    handoff: ["Arrived", helper, "Handoff"],
+    receive: [r.phase, owner && ["Arrived","Handoff"].includes(r.phase), "On loan"],
     return: ["On loan", helper, "Returned"]
   };
   if (!Object.hasOwn(transition, action)) return reject();
   const [from, allowed, to] = transition[action];
   if (!allowed || r.phase !== from) return reject();
   const updated = await q(
-    "UPDATE help SET rev=rev+1,phase=?,helper=?,contact=?,item=?,spot=?,due=? WHERE id=? AND rev=?",
+    "UPDATE help SET rev=rev+1,phase=?,helper=?,contact=?,item=?,spot=?,due=?,durationMinutes=?,chargerType=? WHERE id=? AND rev=?",
     to,
     to === "Open" ? null : action === "offer" ? sid : r.helper,
     to === "Open" ? null : action === "offer" ? contact : r.contact,
     action === "edit" ? item : r.item,
     action === "edit" ? spot : r.spot,
-    action === "receive" ? Date.now() + [60, 120, 30, 60, 30, 1440][r.item] * 6e4 : r.due,
+    action === "receive" ? Date.now() + (r.durationMinutes || [60, 120, 30, 60, 30, 1440, 60, 60][r.item]) * 6e4 : r.due,
+    action === "edit" ? durationMinutes??r.durationMinutes : r.durationMinutes,
+    action === "edit" ? chargerType??r.chargerType : r.chargerType,
     id,
     rev
   ).run();

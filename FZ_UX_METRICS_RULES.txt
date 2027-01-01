@@ -1,0 +1,23 @@
+// ONLY IF MISSING: merge this match into the existing
+// match /databases/{database}/documents { ... } block.
+// Never replace the production rules with the local reference.
+// Uses existing fzUser() and fzMonitor() helpers.
+match /fzUxMetrics/{eid} {
+  function validMetric(d) {
+    return d.keys().hasAll(['id','attempt','screen','kind','value','at']) &&
+      d.keys().hasOnly(['id','attempt','screen','kind','value','at']) &&
+      d.id == eid && eid.matches('[a-f0-9-]{36}') &&
+      d.attempt is string && d.attempt.matches('[a-f0-9-]{36}') &&
+      d.at == request.time && d.value is number &&
+      ((d.screen in ['needs','location','reviewNeed','lend'] &&
+        ((d.kind in ['start','view','abandon'] && d.value == 0) ||
+         (d.kind in ['repeat','error','hesitate','autoContrast','manualContrast'] && d.value == 1) ||
+         (d.kind == 'complete' && d.value >= 0 && d.value <= 86400))) ||
+       (d.screen == 'feedback' &&
+        ((d.kind == 'feedback' && d.value in [-1,0,1]) ||
+         (d.kind == 'sus' && d.value >= 0 && d.value <= 100))));
+  }
+  allow create: if fzUser() && validMetric(request.resource.data);
+  allow read: if fzMonitor();
+  allow update, delete: if false;
+}

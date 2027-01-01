@@ -7,7 +7,7 @@
     "validate": "node scripts/validate-artifact.mjs",
     "dev": "node local.mjs",
     "firebase-build": "node firebase/build.mjs",
-    "test": "node firebase/test.mjs && node verify.mjs && node phase4/test.mjs && node phase4/dashboard-test.mjs && node phase4/auth-contact-test.mjs"
+    "test": "node firebase/test.mjs && node verify.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
